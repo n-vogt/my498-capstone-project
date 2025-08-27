@@ -1,0 +1,427 @@
+---
+title: "Analysis"
+date: "2025-08-19"
+output: html_document
+---
+
+## FIGURE 1
+
+```{r figure_1}
+library(tidyverse)
+library(ggimage)
+
+setwd("/Users/nv/Documents/summer/01_code")
+
+eu_2023 <- c(
+  "Austria", "Belgium", "Bulgaria", "Croatia", "Cyprus", "Czech Republic", 
+  "Denmark", "Estonia", "Finland", "France", "Germany", "Greece", 
+  "Hungary", "Ireland", "Italy", "Latvia", "Lithuania", "Luxembourg", 
+  "Malta", "Netherlands", "Poland", "Portugal", "Romania", "Slovakia", 
+  "Slovenia", "Spain", "Sweden", "United Kingdom"
+)
+
+get_share_by_dest <- function(csv, dest) {
+  country <- read_csv(csv) %>% 
+    select(
+      origin      = `Country of citizenship`,
+      destination = `Geopolitical entity (reporting)`,
+      year        = TIME_PERIOD,
+      permits     = OBS_VALUE
+    ) %>%
+    filter(destination %in% eu_2023)
+  
+  total <- sum(country$permits, na.rm = TRUE)
+  
+  dest_total <- sum(country$permits[country$destination == dest], na.rm = TRUE)
+  
+  share_dest <- dest_total / total
+  
+  return(share_dest)
+}
+
+## Algeria - France 
+algeria_france_share <- get_share_by_dest("../00_data/eurostat-2025a/44_Algeria/migr_resfirst_algeria.csv", "France")
+
+## Syria - Germany
+syria_germany_share <- get_share_by_dest("../00_data/eurostat-2025a/149_Syria/migr_resfirst_syria.csv", "Germany")
+
+## Argentina -  Spain
+argentina_spain_share <- get_share_by_dest("../00_data/eurostat-2025a/95_Argentina/migr_resfirst_argentina.csv", "Spain")
+
+## Bangladesh - Italy 
+bangladesh_italy_share <- get_share_by_dest("../00_data/eurostat-2025a/118_Bangladesh/migr_resfirst_bangladesh.csv", "Italy")
+
+## Belarus - Poland 
+belarus_poland_share <- get_share_by_dest("../00_data/eurostat-2025a/16_Belarus/migr_resfirst_belarus.csv", "Poland")
+
+## Suriname - Netherlands
+suriname_netherlands_share <- get_share_by_dest("../00_data/eurostat-2025a/104_Suriname/migr_resfirst_suriname.csv", "Netherlands")
+
+## Plot 
+figure <- data.frame(
+  origin = c("Algeria", "Syria", "Argentina", "Bangladesh", "Belarus", "Suriname"),
+  destination = c("France", "Germany", "Spain", "Italy", "Poland", "Netherlands"),
+  share = c(
+    algeria_france_share, 
+    syria_germany_share, 
+    argentina_spain_share, 
+    bangladesh_italy_share,
+    belarus_poland_share, 
+    suriname_netherlands_share
+  ),
+  flag_url = c(
+    "https://flagcdn.com/w40/fr.png",  # France
+    "https://flagcdn.com/w40/de.png",  # Germany
+    "https://flagcdn.com/w40/es.png",  # Spain
+    "https://flagcdn.com/w40/it.png",  # Italy
+    "https://flagcdn.com/w40/pl.png",  # Poland
+    "https://flagcdn.com/w40/nl.png"   # Netherlands
+  )
+)
+
+# # Plot
+fig_migr_resfirst_concentration <- ggplot(figure, aes(x = share, y = reorder(origin, share))) +
+  geom_bar(stat = "identity", fill = "lightblue") +
+  
+  geom_text(
+    aes(label = paste0(destination, ": ", scales::percent(share, accuracy = 0.01))), 
+    hjust = -0.2, color = "black", fontface = "bold", size = 4
+  ) +
+  
+  geom_image(aes(image = flag_url), size = 0.08, hjust = 1.2, vjust = 0.5) +
+  
+  scale_x_continuous(
+    labels = scales::percent,
+    breaks = seq(0, 1, 0.25), # Ticks at 0%, 25%, 50%, 75%, 100%
+    limits = c(0, 1)          # Stops axis at 100%
+  ) +
+  coord_cartesian(clip = "off") +
+  
+  labs(
+    # title = "Share of First Residence Permits Granted by a Single\nEU Member State Out of All Permits Issued by the EU*\nby Country of Origin (2010–2023)",
+    title = "Share of First Residence Permits Granted\nby the Main EU Destination Country,\nby Country of Origin (2010-2023)",
+    x = "Share of Permits",
+    y = "Country of Origin",
+    caption = "*Statistics include Croatia from 2013 and the United Kingdom until 2018.\nSource: Eurostat (migr_resfirst)"
+  ) +
+  
+  theme_classic() +
+  theme(
+    axis.text.y = element_text(size = 14),
+    axis.text.x = element_text(size = 12),
+    plot.title = element_text(size = 14, face = "bold", hjust = 0),
+    plot.caption = element_text(size = 10, hjust = 0, face = "italic"),
+    plot.margin = margin(t = 20, r = 20, b = 20, l = 20),
+    axis.title.x = element_text(size = 14, margin = margin(t = 15)),
+    axis.title.y = element_text(size = 14, margin = margin(r = 15))
+  )
+
+ggsave("../02_plots/00_figure_1.png", plot = fig_migr_resfirst_concentration, width = 10, height = 6, dpi = 300)
+```
+
+## FIGURE 2
+
+```{r figure_2}
+setwd("/Users/nv/Documents/summer")
+
+# List of 26 EU Member States (excluding Croatia and the UK)
+eu26 <- c(
+  "Austria","Belgium","Bulgaria","Cyprus","Czechia","Denmark","Estonia",
+  "Finland","France","Germany","Greece","Hungary","Ireland","Italy",
+  "Latvia","Lithuania","Luxembourg","Malta","Netherlands","Poland",
+  "Portugal","Romania","Slovakia","Slovenia","Spain","Sweden"
+)
+
+# Load Eurostat migration data for Israel
+israel <- read_csv("00_data/eurostat-2025a/141_Israel/estat_migr_resfirst_filtered_en.csv")
+
+# Keep only relevant columns and filter for EU26 destinations, year = 2023
+israel <- israel %>%  
+    select(
+      origin      = `Country of citizenship`,
+      destination = `Geopolitical entity (reporting)`,
+      year        = TIME_PERIOD,
+      permits     = OBS_VALUE
+    ) %>%
+    filter(destination %in% eu26, year == 2023)
+
+# Calculate each destination’s share of total Israeli permits in 2023
+israel <- israel %>% 
+  mutate(share = permits / sum(permits))
+
+## FIGURE 4: Distribution of permits issued to Israelis across EU26 destinations
+plot_israel <- ggplot(israel, aes(x = reorder(destination, -share), y = share)) +
+  geom_col(fill = "#2c7fb8", alpha = 0.9) +  
+  geom_hline(yintercept = 1/26, color = "red", linetype = "dashed", size = 1) +
+  labs(
+    title = "Distribution of Permits Issued to Israelis among the EU26 (2023)",
+    subtitle = "Theil's L = 0.49; IHDI = 0.813\nTotal Annual Outflow (T Israel 2023) = 9,113",
+    x = NULL,
+    y = "Share of Israeli Migrants",
+    caption  = "Source: Eurostat (2025a)"
+  ) +
+  theme_classic(base_size = 14) +
+  theme(
+    plot.title.position = "plot",
+    axis.text.x  = element_text(angle = 60, hjust = 1, size = 12),
+    axis.text.y  = element_text(size = 13),
+    axis.title.y = element_text(size = 15, margin = margin(r = 8)),
+    plot.title   = element_text(size = 19, face = "bold"),
+    plot.subtitle= element_text(size = 13, color = "grey30"),
+    
+    # Gridline adjustments
+    panel.grid.major.x = element_line(color = "grey85", linetype = "dotted"), 
+    panel.grid.major.y = element_line(color = "grey85"),                      
+    panel.grid.minor   = element_blank(),
+    
+    # Force axes at bottom/left only
+    axis.line.x = element_line(color = "black"),
+    axis.line.y = element_line(color = "black"),
+    
+    plot.caption = element_text(hjust = 0, size = 10, face = "italic")
+  )
+
+# Save plot to file
+ggsave("01_figure_2.png", plot_israel, width = 10, height = 6, dpi = 300)
+
+```
+
+## FIGURE 3
+
+```{r figure_3}
+
+# Load Eurostat migration data for El Salvador
+el_salvador <- read_csv("00_data/eurostat-2025a/89_El_Salvador/estat_migr_resfirst_filtered_en.csv")
+
+# Keep only relevant columns and filter for EU26 destinations, year = 2023
+el_salvador <- el_salvador %>%  
+    select(
+      origin      = `Country of citizenship`,
+      destination = `Geopolitical entity (reporting)`,
+      year        = TIME_PERIOD,
+      permits     = OBS_VALUE
+    ) %>%
+    filter(destination %in% eu26, year == 2023)
+
+# Calculate each destination’s share of total Salvadoran permits in 2023
+el_salvador <- el_salvador %>% 
+  mutate(share = permits / sum(permits))
+
+## FIGURE 5: Distribution of permits issued to Salvadorans across EU26 destinations
+plot_el_salvador <- ggplot(el_salvador, aes(x = reorder(destination, -share), y = share)) +
+  geom_col(fill = "#2c7fb8", alpha = 0.9) +  # bars ordered by share
+  geom_hline(yintercept = 1/26, color = "red", linetype = "dashed", size = 1) + # equality line
+  labs(
+    title    = "Distribution of Permits Issued to Salvadorans among the EU26 (2023)",
+    subtitle = "Theil's L = 4.66; IHDI = 0.678\nTotal Annual Outflow (T El Salvador 2023) = 8,990",
+    x        = NULL,
+    y        = "Share of Salvadoran Migrants",
+    caption  = "Source: Eurostat (2025a)"
+  ) +
+  theme_classic(base_size = 14) +
+  theme(
+    plot.title.position = "plot",                          # title spans full width
+    axis.text.x  = element_text(angle = 60, hjust = 1, size = 12), # country names
+    axis.text.y  = element_text(size = 13),                        # y-axis numbers
+    axis.title.y = element_text(size = 15, margin = margin(r = 8)),# y-axis title
+    plot.title   = element_text(size = 19, face = "bold"),         # main heading
+    plot.subtitle= element_text(size = 13, color = "grey30"),
+    
+    # Gridline adjustments
+    panel.grid.major.x = element_line(color = "grey85", linetype = "dotted"), 
+    panel.grid.major.y = element_line(color = "grey85"),                      
+    panel.grid.minor   = element_blank(),
+    
+    # Force axes at bottom/left only
+    axis.line.x = element_line(color = "black"),
+    axis.line.y = element_line(color = "black"),
+    
+    # Caption formatting (bottom-left)
+    plot.caption = element_text(hjust = 0, size = 10, face = "italic")
+  )
+
+# Save plot to file
+ggsave("02_figure_3.png", plot_el_salvador, width = 10, height = 6, dpi = 300)
+
+
+
+```
+
+## FIGURE 4
+
+```{r figure_4}
+library(modelsummary)
+library(gt)
+library(tidyverse)
+
+d <- read_csv("/Users/nv/Documents/summer/00_data/02_final_dataset.csv")
+
+# Remove the micro-state of Vanuatu and South Sudan prior to its independence
+d <- d[!(d$origin == "South Sudan" & d$year == 2011), ]
+d <- d[!(d$origin == "South Sudan" & d$year == 2010), ]
+d <- d[!(d$origin == "Vanuatu"), ]
+
+# Keep only rows for which an IHDI score is available 
+d <- d[!is.na(d$ihdi) & !is.na(d$L), ] # now n = 1705 (previously it was n = 1876)
+
+## FIGURE 4: Scatterplot of development (IHDI) and pioneerism (Theil’s L) for all country–year observations, 2010–2023
+plot_all_obs <- ggplot(d, aes(x = ihdi, y = L)) +
+  geom_point(alpha = 0.4, color = "steelblue") +
+  scale_x_continuous(
+    limits = c(0, 1),         
+    breaks = seq(0, 1, 0.2)  
+  ) +
+  scale_y_continuous(
+    limits = c(0, 14.7225),    
+    breaks = seq(0, 14, 2), 
+    expand = expansion(mult = c(0, 0.01)) 
+  ) +
+  labs(
+    title = "Association between Development and Pioneerism",
+    subtitle = "All country–year observations, 2010–2023 (coverage varies by country)",
+    x = "Inequality-adjusted Human Development Index (IHDI)",
+    y = "Theil's L (Lower Values = Greater Pioneerism)",
+    caption = "Source: Eurostat (2025a); United Nations Development Programme (2025)"
+  ) +
+  theme_light(base_size = 14) +
+  theme(
+    plot.subtitle = element_text(size = 12),
+    panel.grid.major = element_line(color = "grey80"),
+    panel.grid.minor = element_blank(),
+    plot.caption     = element_text(hjust = 1, size = 10, face = "italic")
+  )
+
+ggsave("03_figure_4.png", plot_all_obs, width = 10, height = 6, dpi = 300)
+
+```
+
+## TABLE 1
+
+```{r table_1}
+## TABLE 1: Regression models of development (IHDI) and pioneerism (Theil’s L)
+
+# (1) Baseline model: Development only
+lm_1 <- lm_robust(L ~ ihdi, data = d, clusters = origin, se_type = "CR2")
+# (2) Add control: total annual outflow (log-transformed)
+lm_2 <- lm_robust(L ~ ihdi + log(t_origin_year + 1), data = d, clusters = origin, se_type = "CR2")
+
+# (3) Exclude Anglophone origins and re-estimate
+d_excl_eng <- d[!d$language %in% c("English", "English co-official"), ]
+lm_3 <- lm_robust(
+  L ~ ihdi + log(t_origin_year + 1),
+  data = d_excl_eng,
+  clusters = origin,
+  se_type = "CR2"
+)
+
+# Compile models into a regression table
+tab <- modelsummary(
+  list(lm_1, lm_2, lm_3),   # two models side by side (1) and (2)
+  statistic = "({std.error})",
+  stars = TRUE,
+  coef_map = c(
+    "(Intercept)" = "(Intercept)",
+    "ihdi" = "Development",
+    "log(t_origin_year + 1)" = "Total Annual Outflow"  # rename control
+  ),
+  gof_map = data.frame(
+    raw = c("nobs", "adj.r.squared"),
+    clean = c("Observations", "Adjusted R²"),
+    fmt = c(0, 3)
+  ),
+  output = "gt",
+  notes = "Total Annual Outflow is log-transformed." 
+)
+
+# Style the regression table (fonts, colors, borders)
+tab_styled <- tab %>%
+  tab_options(
+    table.background.color = "grey95",
+    table.font.size = 12,
+    heading.align = "left",
+    table.border.top.color = "grey70",
+    table.border.bottom.color = "grey70",
+    table_body.hlines.color = "grey80",
+    table_body.vlines.color = "grey80"
+  ) %>%
+  tab_style(
+    style = cell_text(weight = "bold"),
+    locations = cells_column_labels()
+  )
+
+# Save table as PNG
+gtsave(tab_styled, "04_table_1.png")
+```
+
+
+## FIGURE 5
+
+```{r figure_5}
+
+# Correlation between emigration volume (T) and pioneerism (Theil’s L)
+cor.test(d$t_origin_year, d$L, method = "pearson")
+cor.test(d$t_origin_year, d$L, method = "spearman")
+
+# Categorize origin-year emigration volumes (T) into four groups
+d$t_group <- cut(
+  d$t_origin_year,
+  breaks = c(-Inf, 1000, 5000, 20000, Inf),
+  labels = c("Very low (≤1k)", "Low (1k–5k)", "Medium (5k–20k)", "High (>20k)")
+)
+
+## FIGURE 5: Scatterplot of development (IHDI) and pioneerism (Theil’s L),
+## with observations grouped by total annual outflow
+plot_outflow_grouped <- ggplot(d, aes(x = ihdi, y = L, color = t_group)) +
+  geom_point(aes(alpha = t_group)) +
+  scale_x_continuous(
+    limits = c(0, 1),
+    breaks = seq(0, 1, 0.2)
+  ) +
+  scale_y_continuous(
+    limits = c(0, 14.7225),          
+    breaks = seq(0, 14, 2),     
+    expand = expansion(mult = c(0, 0.01))  
+  ) +
+  scale_color_brewer(palette = "Blues") +
+  scale_alpha_manual(values = c(0.5, 0.6, 0.7, 0.8)) +
+  labs(
+    title = "Association between Development and Pioneerism",
+    subtitle = "Country–year observations grouped by total annual outflow (T Origin, Year)",
+    x = "Inequality-adjusted Human Development Index (IHDI)",
+    y = "Theil's L (Lower Values = Greater Pioneerism)",
+    color = "Total Annual Outflow (T Origin, Year)",
+    alpha = "Total Annual Outflow (T Origin, Year)",
+    caption = "Source: Eurostat (2025a); United Nations Development Programme (2025)"
+  ) +
+  theme_light(base_size = 14) +
+  theme(
+    legend.title = element_text(size = 12),
+    plot.subtitle = element_text(size = 12),
+    panel.grid.major = element_line(color = "grey80"),
+    panel.grid.minor = element_blank(),
+    plot.caption     = element_text(hjust = 1, size = 10, face = "italic")
+  )
+
+# Export plot as PNG
+ggsave("05_figure_5.png", plot_outflow_grouped, width = 10, height = 6, dpi = 300)
+
+
+## Relationship between Theil's L and T (normalised by country-year population size)
+
+# Create per-capita outflow 
+d <- d %>%
+  mutate(t_per_capita = t_origin_year / (pop_total * 1e6))
+
+
+# Regression: L ~ development + log(per-capita outflow + 1)
+lm_percap <- lm_robust(
+  L ~ ihdi + log(t_per_capita + 1),
+  data = d,
+  clusters = origin,   # cluster by origin country
+  se_type = "CR2"
+)
+
+summary(lm_percap)
+
+```
+

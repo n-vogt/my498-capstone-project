@@ -1,0 +1,1683 @@
+---
+title: "Data Collection"
+date: "2025-08-12"
+output: html_document
+---
+
+```{r setup}
+# Set the primary directory for the project
+odir <- "/Users/nv/Documents/summer/summer/00_data/eurostat-2025a" # adapt as needed
+
+# Create the directory if it does not already exist
+if(dir.exists(odir)){ } else { dir.create(odir) }
+
+# Set odir as my working directory 
+setwd(odir)
+
+options(readr.show_col_types = FALSE)
+
+# Library
+library(tidyverse)
+
+```
+
+# Constructing Raw Datasets
+
+## (1) First Residence Permits (Eurostat, migr_resfirst)
+
+```{r constants and functions}
+
+# --- Initialise empty results dataframe -----------------------
+data <- data.frame(
+  origin = character(0),
+  year = integer(0),
+  t_origin_year = integer(0),
+  zeros = integer(0),
+  L = numeric(0),
+  L_normalised = numeric(0),
+  Theil_T = numeric(0),
+  Theil_T_normalised = numeric(0),
+  HHI = numeric(0),
+  HHI_normalised = numeric(0),
+  Gini = numeric(0),
+  Gini_normalised = numeric(0),
+  CV = numeric(0),
+  CV_normalised = numeric(0),
+  Atkinson_e02 = numeric(0),
+  CR4 = numeric(0),
+  CR4_normalised = numeric(0)
+)
+
+# --- Constants ------------------------------------------------
+
+# List of 26 EU member states without Croatia and the UK
+eu26 <- c(
+  "Austria","Belgium","Bulgaria","Cyprus","Czechia","Denmark","Estonia",
+  "Finland","France","Germany","Greece","Hungary","Ireland","Italy",
+  "Latvia","Lithuania","Luxembourg","Malta","Netherlands","Poland",
+  "Portugal","Romania","Slovakia","Slovenia","Spain","Sweden"
+)
+
+# Number of units (countries)
+N <- length(eu26) 
+
+eps <- 1e-8
+
+# Function to compute Theil's L maximum with eps-smoothing
+theil_L_ceiling <- function(N, eps) {
+  val <- (1/N) * ( log(N*(1 + (N-1)*eps)) + (N-1)*log((1 + (N-1)*eps)/(N*eps)) )
+  return(val)
+}
+
+# Maximum possible Theil's L for N countries
+L_max <- theil_L_ceiling(N, eps)
+
+# --- Helper Functions -----------------------------------------
+
+get_shares <- function(permits) {
+  # ------------------------------------------------------------
+  # Compute destination shares from permit counts.
+  #
+  # Floors very small shares at eps (to avoid zeros) 
+  # and renormalises so that the shares sum exactly to 1.
+  #
+  # Parameters
+  # ----------
+  # permits : numeric vector
+  #     Number of permits per destination (must be length N, non-negative, no NA)
+  #
+  # Returns
+  # -------
+  # numeric vector
+  #     Destination shares, length N, summing to 1
+  # ------------------------------------------------------------
+  if (!is.numeric(permits)) stop("`permits` must be numeric.")
+  if (anyNA(permits)) stop("`permits` contains NA.")
+  if (length(permits) != N) stop(sprintf("Expected %d destinations, got %d.", N, length(permits)))
+  if (any(permits < 0)) stop("`permits` cannot be negative.")
+  
+  t_origin_year <- sum(permits)
+  shares_raw <- if (t_origin_year > 0) permits / t_origin_year else rep(0, N)
+  shares_floored <- pmax(shares_raw, eps)
+  shares_renormalised <- shares_floored / sum(shares_floored)
+  
+  # sanity check
+  ssum <- sum(shares_renormalised)
+  if (abs(ssum - 1) > 1e-12) {
+    stop(sprintf("Renormalised shares sum to %.17f, not 1.", ssum))
+  }
+  return(shares_renormalised)
+}
+
+# Theil's L (GE(0))
+get_L <- function(permits) {
+  # ------------------------------------------------------------
+  # Compute Theil's L index (GE(0)) from permit shares.
+  #
+  # Theil's L measures inequality based on the mean log deviation.
+  # Uses destination shares (renormalised with eps-flooring).
+  #
+  # Parameters
+  # ----------
+  # permits : numeric vector
+  #     Number of permits per destination (length N, non-negative, no NA)
+  #
+  # Returns
+  # -------
+  # numeric scalar
+  #     Theil's L index
+  # ------------------------------------------------------------
+  shares <- get_shares(permits)
+  L <- -mean(log(N * shares))
+  return(L)
+}
+
+# Theil's T (GE(1))
+get_Theil_T <- function(permits) {
+  shares <- get_shares(permits)
+  val <- sum(shares * log(N * shares))
+  return(val)
+}
+
+# Herfindahl–Hirschman Index
+get_HHI <- function(permits) {
+  shares <- get_shares(permits)
+  val <- sum(shares^2)
+  return(val)
+}
+
+# Gini Index 
+get_Gini <- function(permits) {
+  shares <- sort(get_shares(permits))
+  k <- seq_along(shares)
+  val <- (2 * sum(k * shares) - (length(shares) + 1)) / length(shares)
+  return(val)
+}
+
+# Coefficient of Variation 
+get_CV <- function(permits) {
+  shares <- get_shares(permits)
+  mu <- mean(shares)                # = 1/N
+  sigma <- sqrt(mean((shares - mu)^2))
+  val <- sigma / mu
+  return(val)
+}
+
+# Normalised Atkinson Index
+get_Atkinson <- function(permits, epsilon = 0.2) {
+  shares <- get_shares(permits)
+  if (epsilon == 1) {
+    val <- 1 - N * exp(mean(log(shares)))
+    return(val)
+  } else {
+    val <- 1 - N * (mean(shares^(1 - epsilon)))^(1 / (1 - epsilon))
+    return(val)
+  }
+}
+
+# CR4 (Concentration Ratio of top 4 shares)
+get_CR4 <- function(permits) {
+  shares <- sort(get_shares(permits), decreasing = TRUE)
+  val <- sum(shares[1:4])
+  return(val)
+}
+
+# --- Main Function to Create Dataset -------------------------
+
+
+get_origin_data <- function(csv) {
+  # ------------------------------------------------------------
+  # Load and compute inequality metrics for one country of origin in a given year.
+  #
+  # Reads a CSV file of migration permits, filters destinations to EU26,
+  # and aggregates data by year. For each year, computes total permits,
+  # number of zeros, and a range of inequality and concentration indices
+  # (Theil’s L, Theil’s T, HHI, Gini, CV, Atkinson, CR4).
+  # Also adds normalised versions of the indices for comparability.
+  #
+  # Parameters
+  # ----------
+  # csv : string
+  #     Path to a CSV file containing Eurostat migration permit data
+  #     with fields: Country of citizenship, Geopolitical entity (reporting),
+  #     TIME_PERIOD, OBS_VALUE
+  #
+  # Returns
+  # -------
+  # data.frame
+  #     Per-origin, per-year summary with raw and normalised indices:
+  #     origin, year, total permits, zeros, L, Theil_T, HHI, Gini, CV,
+  #     Atkinson (ε=0.2), CR4, and their normalised variants
+  # ------------------------------------------------------------
+  
+  country <- read_csv(csv) %>% 
+    select(
+      origin      = `Country of citizenship`,
+      destination = `Geopolitical entity (reporting)`,
+      year        = TIME_PERIOD,
+      permits     = OBS_VALUE
+    ) %>%
+    filter(destination %in% eu26)
+  
+  origin_name <- country$origin[1]
+  
+  origin_data <- country %>% 
+    group_by(year) %>% 
+    summarise(
+      t_origin_year = sum(permits),
+      zeros         = sum(permits == 0),
+      L             = get_L(permits),
+      Theil_T       = get_Theil_T(permits),
+      HHI           = get_HHI(permits),
+      Gini          = get_Gini(permits),
+      CV            = get_CV(permits),
+      Atkinson_e02  = get_Atkinson(permits, epsilon = 0.2),
+      CR4           = get_CR4(permits),
+      .groups = "drop"
+    ) %>% 
+    mutate(
+      L_normalised            = L / L_max,                
+      Theil_T_normalised      = Theil_T / log(N),         
+      HHI_normalised          = (HHI - 1/N) / (1 - 1/N),  
+      Gini_normalised         = Gini / ((N - 1)/N),       
+      CV_normalised           = CV / sqrt(N - 1),       
+      CR4_normalised          = (CR4 - 4/N) / (1 - 4/N)   
+    ) %>% 
+    mutate(origin = origin_name) %>% 
+    select(
+      origin, year, t_origin_year, zeros,
+      L, L_normalised,
+      Theil_T, Theil_T_normalised,
+      HHI, HHI_normalised,
+      Gini, Gini_normalised,
+      CV, CV_normalised,
+      Atkinson_e02,
+      CR4, CR4_normalised
+    )
+  
+  return(origin_data)
+}
+
+```
+
+#### 1 Iceland
+
+```{r}
+iceland_1 <- get_origin_data("1_Iceland/estat_migr_resfirst_filtered_en.csv")
+data <- bind_rows(data, iceland_1)
+```
+
+#### 2 Liechtenstein
+
+```{r}
+liechtenstein_2 <- get_origin_data("2_Liechtenstein/estat_migr_resfirst_filtered_en.csv")
+data <- bind_rows(data, liechtenstein_2)
+```
+
+#### 3 Norway
+
+```{r}
+norway_3 <- get_origin_data("3_Norway/estat_migr_resfirst_filtered_en.csv")
+data <- bind_rows(data, norway_3)
+```
+
+#### 4 Switzerland 
+
+```{r}
+switzerland_4 <- get_origin_data("4_Switzerland/estat_migr_resfirst_filtered_en.csv")
+data <- bind_rows(data, switzerland_4)
+```
+
+- Not UK
+- Not British Overseas Territories
+
+#### 5 Bosnia and Herzegovina
+
+```{r}
+bosnia_and_herzegovina_5 <- get_origin_data("5_Bosnia_and_Herzegovina/estat_migr_resfirst_filtered_en.csv")
+data <- bind_rows(data, bosnia_and_herzegovina_5)
+```
+
+#### 6 Montenegro
+
+```{r}
+data <- bind_rows(data, get_origin_data("6_Montenegro/estat_migr_resfirst_filtered_en.csv"))
+```
+
+#### 7 Moldova
+
+```{r}
+data <- bind_rows(data, get_origin_data("7_Moldova/estat_migr_resfirst_filtered_en.csv"))
+```
+
+#### 8 North Macedonia
+
+```{r}
+data <- bind_rows(data, get_origin_data("8_North_Macedonia/estat_migr_resfirst_filtered_en.csv"))
+```
+
+#### 9 Georgia
+
+```{r}
+data <- bind_rows(data, get_origin_data("9_Georgia/estat_migr_resfirst_filtered_en.csv"))
+```
+
+#### 10 Albania
+
+```{r}
+data <- bind_rows(data, get_origin_data("10_Albania/estat_migr_resfirst_filtered_en.csv"))
+```
+
+#### 11 Serbia
+
+```{r}
+data <- bind_rows(data, get_origin_data("11_Serbia/estat_migr_resfirst_filtered_en.csv"))
+```
+
+#### 12 Turkey
+
+```{r}
+data <- bind_rows(data, get_origin_data("12_Turkey/estat_migr_resfirst_filtered_en.csv"))
+```
+
+#### 13 Ukraine
+
+```{r}
+data <- bind_rows(data, get_origin_data("13_Ukraine/estat_migr_resfirst_filtered_en.csv"))
+```
+
+#### 14 Kosovo
+
+```{r}
+data <- bind_rows(data, get_origin_data("14_Kosovo/estat_migr_resfirst_filtered_en.csv"))
+```
+
+#### 15 Andorra
+
+```{r}
+data <- bind_rows(data, get_origin_data("15_Andorra/estat_migr_resfirst_filtered_en.csv"))
+```
+
+#### 16 Belarus
+
+```{r}
+data <- bind_rows(data, get_origin_data("16_Belarus/estat_migr_resfirst_filtered_en.csv"))
+```
+
+#### 17 Russia
+
+```{r}
+data <- bind_rows(data, get_origin_data("17_Russia/estat_migr_resfirst_filtered_en.csv"))
+```
+
+#### 18 Angola
+
+```{r}
+data <- bind_rows(data, get_origin_data("18_Angola/estat_migr_resfirst_filtered_en.csv"))
+```
+
+#### 19 Cameroon
+
+```{r}
+data <- bind_rows(data, get_origin_data("19_Cameroon/estat_migr_resfirst_filtered_en.csv"))
+```
+
+#### 20 Central African Republic
+
+```{r}
+data <- bind_rows(data, get_origin_data("20_Central_African_Republic/estat_migr_resfirst_filtered_en.csv"))
+```
+
+#### 21 Chad 
+
+```{r}
+data <- bind_rows(data, get_origin_data("21_Chad/estat_migr_resfirst_filtered_en.csv"))
+```
+
+#### 22 Congo
+
+```{r}
+data <- bind_rows(data, get_origin_data("22_Congo/estat_migr_resfirst_filtered_en.csv"))
+```
+
+#### 23 Democratic Republic of the Congo
+
+```{r}
+data <- bind_rows(data, get_origin_data("23_Democratic_Republic_Congo/estat_migr_resfirst_filtered_en.csv"))
+```
+
+#### 24 Equatorial Guinea
+
+```{r}
+data <- bind_rows(data, get_origin_data("24_Equatorial_Guinea/estat_migr_resfirst_filtered_en.csv"))
+```
+
+#### 25 Gabon
+
+```{r}
+data <- bind_rows(data, get_origin_data("25_Gabon/estat_migr_resfirst_filtered_en.csv"))
+```
+
+#### 26 Sao Tome and Principe
+
+```{r}
+data <- bind_rows(data, get_origin_data("26_Sao_Tome_and_Principe/estat_migr_resfirst_filtered_en.csv"))
+```
+
+#### 27 Burundi
+```{r}
+data <- bind_rows(data, get_origin_data("27_Burundi/estat_migr_resfirst_filtered_en.csv"))
+```
+
+#### 28 Comoros
+
+```{r}
+data <- bind_rows(data, get_origin_data("28_Comoros/estat_migr_resfirst_filtered_en.csv"))
+```
+
+#### 29 Djibouti
+
+```{r}
+data <- bind_rows(data, get_origin_data("29_Djibouti/estat_migr_resfirst_filtered_en.csv"))
+```
+
+#### 30 Eritrea
+
+```{r}
+data <- bind_rows(data, get_origin_data("30_Eritrea/estat_migr_resfirst_filtered_en.csv"))
+```
+
+#### 31 Ethiopia
+
+```{r}
+data <- bind_rows(data, get_origin_data("31_Ethiopia/estat_migr_resfirst_filtered_en.csv"))
+```
+
+#### 32 Kenya
+```{r}
+data <- bind_rows(data, get_origin_data("32_Kenya/estat_migr_resfirst_filtered_en.csv"))
+```
+
+#### 33 Madagascar
+
+```{r}
+data <- bind_rows(data, get_origin_data("33_Madagascar/estat_migr_resfirst_filtered_en.csv"))
+```
+
+#### 34 Malawi
+
+```{r}
+data <- bind_rows(data, get_origin_data("34_Malawi/estat_migr_resfirst_filtered_en.csv"))
+```
+
+#### 35 Mauritius
+
+```{r}
+data <- bind_rows(data, get_origin_data("35_Mauritius/estat_migr_resfirst_filtered_en.csv"))
+```
+
+#### 36 Mozambique
+
+```{r}
+data <- bind_rows(data, get_origin_data("36_Mozambique/estat_migr_resfirst_filtered_en.csv"))
+```
+
+#### 37 Rwanda
+
+```{r}
+data <- bind_rows(data, get_origin_data("37_Rwanda/estat_migr_resfirst_filtered_en.csv"))
+```
+
+#### 38 Seychelles
+
+```{r}
+data <- bind_rows(data, get_origin_data("38_Seychelles/estat_migr_resfirst_filtered_en.csv"))
+```
+
+#### 39 Somalia
+
+```{r}
+data <- bind_rows(data, get_origin_data("39_Somalia/estat_migr_resfirst_filtered_en.csv"))
+```
+
+#### 40 Uganda
+
+```{r}
+data <- bind_rows(data, get_origin_data("40_Uganda/estat_migr_resfirst_filtered_en.csv"))
+```
+
+#### 41 Tanzania 
+```{r}
+data <- bind_rows(data, get_origin_data("41_Tanzania/estat_migr_resfirst_filtered_en.csv"))
+```
+
+#### 42 Zambia
+
+```{r}
+data <- bind_rows(data, get_origin_data("42_Zambia/estat_migr_resfirst_filtered_en.csv"))
+```
+
+#### 43 Zimbabwe
+```{r}
+data <- bind_rows(data, get_origin_data("43_Zimbabwe/estat_migr_resfirst_filtered_en.csv"))
+```
+
+
+#### 44 Algeria
+
+```{r}
+data <- bind_rows(data, get_origin_data("44_Algeria/estat_migr_resfirst_filtered_en.csv"))
+```
+
+#### 45 Egypt
+
+```{r}
+data <- bind_rows(data, get_origin_data("45_Egypt/estat_migr_resfirst_filtered_en.csv"))
+```
+
+#### 46 Libya 
+
+```{r}
+data <- bind_rows(data, get_origin_data("46_Libya/estat_migr_resfirst_filtered_en.csv"))
+```
+
+
+#### 47 Morocco
+
+```{r}
+data <- bind_rows(data, get_origin_data("47_Morocco/estat_migr_resfirst_filtered_en.csv"))
+```
+
+#### 48 South Sudan
+
+```{r}
+data <- bind_rows(data, get_origin_data("48_South_Sudan/estat_migr_resfirst_filtered_en.csv"))
+```
+
+#### 49 Sudan
+
+```{r}
+data <- bind_rows(data, get_origin_data("49_Sudan/estat_migr_resfirst_filtered_en.csv"))
+```
+
+#### 50 Tunisia
+
+```{r}
+data <- bind_rows(data, get_origin_data("50_Tunisia/estat_migr_resfirst_filtered_en.csv"))
+```
+
+#### 51 Botswana
+
+```{r}
+data <- bind_rows(data, get_origin_data("51_Botswana/estat_migr_resfirst_filtered_en.csv"))
+```
+
+#### 52 Lesotho
+
+```{r}
+data <- bind_rows(data, get_origin_data("52_Lesotho/estat_migr_resfirst_filtered_en.csv"))
+```
+
+#### 53 Namibia
+
+```{r}
+data <- bind_rows(data, get_origin_data("53_Namibia/estat_migr_resfirst_filtered_en.csv"))
+```
+
+#### 54 South Africa
+
+```{r}
+data <- bind_rows(data, get_origin_data("54_South_Africa/estat_migr_resfirst_filtered_en.csv"))
+```
+
+#### 55 Eswatini
+
+```{r}
+data <- bind_rows(data, get_origin_data("55_Eswatini/estat_migr_resfirst_filtered_en.csv"))
+```
+
+#### 56 Benin
+
+```{r}
+data <- bind_rows(data, get_origin_data("56_Benin/estat_migr_resfirst_filtered_en.csv"))
+```
+
+#### 57 Burkina Faso
+
+```{r}
+data <- bind_rows(data, get_origin_data("57_Burkina_Faso/estat_migr_resfirst_filtered_en.csv"))
+```
+
+#### 58 Cabo Verde
+
+```{r}
+data <- bind_rows(data, get_origin_data("58_Cabo_Verde/estat_migr_resfirst_filtered_en.csv"))
+```
+
+#### 59 Ivory Coast 
+
+```{r}
+data <- bind_rows(data, get_origin_data("59_Ivory_Coast/estat_migr_resfirst_filtered_en.csv"))
+```
+
+#### 60 The Gambia
+
+```{r}
+data <- bind_rows(data, get_origin_data("60_The_Gambia/estat_migr_resfirst_filtered_en.csv"))
+```
+
+#### 61 Ghana
+
+```{r}
+data <- bind_rows(data, get_origin_data("61_Ghana/estat_migr_resfirst_filtered_en.csv"))
+```
+
+#### 62 Guinea
+
+```{r}
+data <- bind_rows(data, get_origin_data("62_Guinea/estat_migr_resfirst_filtered_en.csv"))
+```
+
+#### 63 Guinea Bissau
+
+```{r}
+data <- bind_rows(data, get_origin_data("63_Guinea_Bissau/estat_migr_resfirst_filtered_en.csv"))
+```
+
+#### 64 Liberia
+
+```{r}
+data <- bind_rows(data, get_origin_data("64_Liberia/estat_migr_resfirst_filtered_en.csv"))
+```
+
+#### 65 Mali
+
+```{r}
+data <- bind_rows(data, get_origin_data("65_Mali/estat_migr_resfirst_filtered_en.csv"))
+```
+
+#### 66 Mauritania
+
+```{r}
+data <- bind_rows(data, get_origin_data("66_Mauritania/estat_migr_resfirst_filtered_en.csv"))
+```
+
+#### 67 Niger
+
+```{r}
+data <- bind_rows(data, get_origin_data("67_Niger/estat_migr_resfirst_filtered_en.csv"))
+```
+
+#### 68 Nigeria
+
+```{r}
+data <- bind_rows(data, get_origin_data("68_Nigeria/estat_migr_resfirst_filtered_en.csv"))
+```
+
+#### 69 Senegal
+
+```{r}
+data <- bind_rows(data, get_origin_data("69_Senegal/estat_migr_resfirst_filtered_en.csv"))
+```
+
+#### 70 Sierra Leone
+
+```{r}
+data <- bind_rows(data, get_origin_data("70_Sierra_Leone/estat_migr_resfirst_filtered_en.csv"))
+```
+
+#### 71 Togo
+
+```{r}
+data <- bind_rows(data, get_origin_data("71_Togo/estat_migr_resfirst_filtered_en.csv"))
+```
+
+#### 72 Canada
+
+```{r}
+data <- bind_rows(data, get_origin_data("72_Canada/estat_migr_resfirst_filtered_en.csv"))
+```
+
+
+#### 73 United States
+
+```{r}
+data <- bind_rows(data, get_origin_data("73_United_States/estat_migr_resfirst_filtered_en.csv"))
+```
+
+#### 74 Antigua and Barbuda
+
+```{r}
+data <- bind_rows(data, get_origin_data("74_Antigua_and_Barbuda/estat_migr_resfirst_filtered_en.csv"))
+```
+
+#### 75 Bahamas
+
+```{r}
+data <- bind_rows(data, get_origin_data("75_Bahamas/estat_migr_resfirst_filtered_en.csv"))
+```
+
+#### 76 Barbados
+
+```{r}
+data <- bind_rows(data, get_origin_data("76_Barbados/estat_migr_resfirst_filtered_en.csv"))
+```
+
+#### 77 Cuba
+
+```{r}
+data <- bind_rows(data, get_origin_data("77_Cuba/estat_migr_resfirst_filtered_en.csv"))
+```
+
+#### 78 Dominica
+
+```{r}
+data <- bind_rows(data, get_origin_data("78_Dominica/estat_migr_resfirst_filtered_en.csv"))
+```
+
+#### 79 Dominican Republic
+
+```{r}
+data <- bind_rows(data, get_origin_data("79_Dominican_Republic/estat_migr_resfirst_filtered_en.csv"))
+```
+
+#### 80 Grenada
+
+```{r}
+data <- bind_rows(data, get_origin_data("80_Grenada/estat_migr_resfirst_filtered_en.csv"))
+```
+
+#### 81 Haiti
+
+```{r}
+data <- bind_rows(data, get_origin_data("81_Haiti/estat_migr_resfirst_filtered_en.csv"))
+```
+
+#### 82 Jamaica
+
+```{r}
+data <- bind_rows(data, get_origin_data("82_Jamaica/estat_migr_resfirst_filtered_en.csv"))
+```
+
+#### 83 Saint Kitts and Nevis
+
+```{r}
+data <- bind_rows(data, get_origin_data("83_Saint_Kitts_and_Nevis/estat_migr_resfirst_filtered_en.csv"))
+```
+
+#### 84 Saint Lucia
+
+```{r}
+data <- bind_rows(data, get_origin_data("84_Saint_Lucia/estat_migr_resfirst_filtered_en.csv"))
+```
+
+#### 85 Saint Vincent and the Grenadines
+
+```{r}
+data <- bind_rows(data, get_origin_data("85_Saint_Vincent_and_the_Grenadines/estat_migr_resfirst_filtered_en.csv"))
+```
+
+#### 86 Trinidad and Tobago
+
+```{r}
+data <- bind_rows(data, get_origin_data("86_Trinidad_and_Tobago/estat_migr_resfirst_filtered_en.csv"))
+```
+
+#### 87 Belize
+
+```{r}
+data <- bind_rows(data, get_origin_data("87_Belize/estat_migr_resfirst_filtered_en.csv"))
+```
+
+#### 88 Costa Rica
+
+```{r}
+data <- bind_rows(data, get_origin_data("88_Costa_Rica/estat_migr_resfirst_filtered_en.csv"))
+```
+
+#### 89 El Salvador
+
+```{r}
+data <- bind_rows(data, get_origin_data("89_El_Salvador/estat_migr_resfirst_filtered_en.csv"))
+```
+
+#### 90 Guatemala
+
+```{r}
+data <- bind_rows(data, get_origin_data("90_Guatemala/estat_migr_resfirst_filtered_en.csv"))
+```
+
+#### 91 Honduras
+
+```{r}
+data <- bind_rows(data, get_origin_data("91_Honduras/estat_migr_resfirst_filtered_en.csv"))
+```
+
+#### 92 Mexico
+
+```{r}
+data <- bind_rows(data, get_origin_data("92_Mexico/estat_migr_resfirst_filtered_en.csv"))
+```
+
+#### 93 Nicaragua
+
+```{r}
+data <- bind_rows(data, get_origin_data("93_Nicaragua/estat_migr_resfirst_filtered_en.csv"))
+```
+
+#### 94 Panama
+
+```{r}
+data <- bind_rows(data, get_origin_data("94_Panama/estat_migr_resfirst_filtered_en.csv"))
+```
+
+#### 95 Argentina
+
+```{r}
+data <- bind_rows(data, get_origin_data("95_Argentina/estat_migr_resfirst_filtered_en.csv"))
+```
+
+#### 96 Bolivia
+
+```{r}
+data <- bind_rows(data, get_origin_data("96_Bolivia/estat_migr_resfirst_filtered_en.csv"))
+```
+
+#### 97 Brazil
+
+```{r}
+data <- bind_rows(data, get_origin_data("97_Brazil/estat_migr_resfirst_filtered_en.csv"))
+```
+
+#### 98 Chile
+
+```{r}
+data <- bind_rows(data, get_origin_data("98_Chile/estat_migr_resfirst_filtered_en.csv"))
+```
+
+#### 99 Colombia
+
+```{r}
+data <- bind_rows(data, get_origin_data("99_Colombia/estat_migr_resfirst_filtered_en.csv"))
+```
+
+#### 100 Ecuador
+
+```{r}
+data <- bind_rows(data, get_origin_data("100_Ecuador/estat_migr_resfirst_filtered_en.csv"))
+```
+
+#### 101 Guyana
+
+```{r}
+data <- bind_rows(data, get_origin_data("101_Guyana/estat_migr_resfirst_filtered_en.csv"))
+```
+
+#### 102 Paraguay
+
+```{r}
+data <- bind_rows(data, get_origin_data("102_Paraguay/estat_migr_resfirst_filtered_en.csv"))
+```
+
+#### 103 Peru
+
+```{r}
+data <- bind_rows(data, get_origin_data("103_Peru/estat_migr_resfirst_filtered_en.csv"))
+```
+
+#### 104 Suriname
+
+```{r}
+data <- bind_rows(data, get_origin_data("104_Suriname/estat_migr_resfirst_filtered_en.csv"))
+```
+
+#### 105 Uruguay
+
+```{r}
+data <- bind_rows(data, get_origin_data("105_Uruguay/estat_migr_resfirst_filtered_en.csv"))
+```
+
+#### 106 Venezuela
+
+```{r}
+data <- bind_rows(data, get_origin_data("106_Venezuela/estat_migr_resfirst_filtered_en.csv"))
+```
+
+#### 107 Kazakhstan
+
+```{r}
+data <- bind_rows(data, get_origin_data("107_Kazakhstan/estat_migr_resfirst_filtered_en.csv"))
+```
+
+#### 108 Kyrgyzstan
+
+```{r}
+data <- bind_rows(data, get_origin_data("108_Kyrgyzstan/estat_migr_resfirst_filtered_en.csv"))
+```
+
+#### 109 Tajikistan
+
+```{r}
+data <- bind_rows(data, get_origin_data("109_Tajikistan/estat_migr_resfirst_filtered_en.csv"))
+```
+
+#### 110 Turkmenistan
+
+```{r}
+data <- bind_rows(data, get_origin_data("110_Turkmenistan/estat_migr_resfirst_filtered_en.csv"))
+```
+
+#### 111 Uzbekistan
+
+```{r}
+data <- bind_rows(data, get_origin_data("111_Uzbekistan/estat_migr_resfirst_filtered_en.csv"))
+```
+
+#### 112 China
+
+```{r}
+data <- bind_rows(data, get_origin_data("112_China/estat_migr_resfirst_filtered_en.csv"))
+```
+
+#### 113 Japan
+
+```{r}
+data <- bind_rows(data, get_origin_data("113_Japan/estat_migr_resfirst_filtered_en.csv"))
+```
+
+#### 114 Mongolia
+
+```{r}
+data <- bind_rows(data, get_origin_data("114_Mongolia/estat_migr_resfirst_filtered_en.csv"))
+```
+
+#### 115 South Korea 
+
+```{r}
+data <- bind_rows(data, get_origin_data("115_South_Korea/estat_migr_resfirst_filtered_en.csv"))
+```
+
+#### 116 Taiwan 
+
+```{r}
+data <- bind_rows(data, get_origin_data("116_Taiwan/estat_migr_resfirst_filtered_en.csv"))
+```
+
+#### 117 Afghanistan
+
+```{r}
+data <- bind_rows(data, get_origin_data("117_Afghanistan/estat_migr_resfirst_filtered_en.csv"))
+```
+
+#### 118 Bangladesh
+
+```{r}
+data <- bind_rows(data, get_origin_data("118_Bangladesh/estat_migr_resfirst_filtered_en.csv"))
+```
+
+#### 119 Bhutan
+
+```{r}
+data <- bind_rows(data, get_origin_data("119_Bhutan/estat_migr_resfirst_filtered_en.csv"))
+```
+
+#### 120 India
+
+```{r}
+data <- bind_rows(data, get_origin_data("120_India/estat_migr_resfirst_filtered_en.csv"))
+```
+
+#### 121 Iran
+
+```{r}
+data <- bind_rows(data, get_origin_data("121_Iran/estat_migr_resfirst_filtered_en.csv"))
+```
+
+#### 122 Maldives
+
+```{r}
+data <- bind_rows(data, get_origin_data("122_Maldives/estat_migr_resfirst_filtered_en.csv"))
+```
+
+#### 123 Nepal
+
+```{r}
+data <- bind_rows(data, get_origin_data("123_Nepal/estat_migr_resfirst_filtered_en.csv"))
+```
+
+#### 124 Pakistan
+
+```{r}
+data <- bind_rows(data, get_origin_data("124_Pakistan/estat_migr_resfirst_filtered_en.csv"))
+```
+
+#### 125 Sri Lanka
+
+```{r}
+data <- bind_rows(data, get_origin_data("125_Sri_Lanka/estat_migr_resfirst_filtered_en.csv"))
+```
+
+#### 126 Brunei 
+
+```{r}
+data <- bind_rows(data, get_origin_data("126_Brunei/estat_migr_resfirst_filtered_en.csv"))
+```
+
+#### 127 Cambodia
+
+```{r}
+data <- bind_rows(data, get_origin_data("127_Cambodia/estat_migr_resfirst_filtered_en.csv"))
+```
+
+#### 128 Indonesia
+
+```{r}
+data <- bind_rows(data, get_origin_data("128_Indonesia/estat_migr_resfirst_filtered_en.csv"))
+```
+
+#### 129 Laos 
+
+```{r}
+data <- bind_rows(data, get_origin_data("129_Laos/estat_migr_resfirst_filtered_en.csv"))
+```
+
+#### 130 Malaysia
+
+```{r}
+data <- bind_rows(data, get_origin_data("130_Malaysia/estat_migr_resfirst_filtered_en.csv"))
+```
+
+#### 131 Myanmar
+
+```{r}
+data <- bind_rows(data, get_origin_data("131_Myanmar/estat_migr_resfirst_filtered_en.csv"))
+```
+
+#### 132 Philippines 
+
+```{r}
+data <- bind_rows(data, get_origin_data("132_Philippines/estat_migr_resfirst_filtered_en.csv"))
+```
+
+#### 133 Singapore
+
+```{r}
+data <- bind_rows(data, get_origin_data("133_Singapore/estat_migr_resfirst_filtered_en.csv"))
+```
+
+#### 134 Thailand
+
+```{r}
+data <- bind_rows(data, get_origin_data("134_Thailand/estat_migr_resfirst_filtered_en.csv"))
+```
+
+#### 135 Timor Leste 
+
+```{r}
+data <- bind_rows(data, get_origin_data("135_Timor_Leste/estat_migr_resfirst_filtered_en.csv"))
+```
+
+#### 136 Vietnam
+
+```{r}
+data <- bind_rows(data, get_origin_data("136_Vietnam/estat_migr_resfirst_filtered_en.csv"))
+```
+
+#### 137 Armenia
+
+```{r}
+data <- bind_rows(data, get_origin_data("137_Armenia/estat_migr_resfirst_filtered_en.csv"))
+```
+
+#### 138 Azerbaijan
+
+```{r}
+data <- bind_rows(data, get_origin_data("138_Azerbaijan/estat_migr_resfirst_filtered_en.csv"))
+```
+
+#### 139 Bahrain
+
+```{r}
+data <- bind_rows(data, get_origin_data("139_Bahrain/estat_migr_resfirst_filtered_en.csv"))
+```
+
+#### 140 Iraq 
+
+```{r}
+data <- bind_rows(data, get_origin_data("140_Iraq/estat_migr_resfirst_filtered_en.csv"))
+```
+
+#### 141 Israel 
+```{r}
+data <- bind_rows(data, get_origin_data("141_Israel/estat_migr_resfirst_filtered_en.csv"))
+```
+
+#### 142 Jordan
+
+```{r}
+data <- bind_rows(data, get_origin_data("142_Jordan/estat_migr_resfirst_filtered_en.csv"))
+```
+
+#### 143 Kuwait 
+
+```{r}
+data <- bind_rows(data, get_origin_data("143_Kuwait/estat_migr_resfirst_filtered_en.csv"))
+```
+
+#### 144 Lebanon
+
+```{r}
+data <- bind_rows(data, get_origin_data("144_Lebanon/estat_migr_resfirst_filtered_en.csv"))
+```
+
+#### 145 Palestine
+
+```{r}
+data <- bind_rows(data, get_origin_data("145_Palestine/estat_migr_resfirst_filtered_en.csv"))
+```
+
+#### 146 Oman
+
+```{r}
+data <- bind_rows(data, get_origin_data("146_Oman/estat_migr_resfirst_filtered_en.csv"))
+```
+
+#### 147 Qatar 
+
+```{r}
+data <- bind_rows(data, get_origin_data("147_Qatar/estat_migr_resfirst_filtered_en.csv"))
+```
+
+#### 148 Saudi Arabia
+
+```{r}
+data <- bind_rows(data, get_origin_data("148_Saudi_Arabia/estat_migr_resfirst_filtered_en.csv"))
+```
+
+#### 149 Syria 
+
+```{r}
+data <- bind_rows(data, get_origin_data("149_Syria/estat_migr_resfirst_filtered_en.csv"))
+```
+
+#### 150 United Arab Emirates
+
+```{r}
+data <- bind_rows(data, get_origin_data("150_United_Arab_Emirates/estat_migr_resfirst_filtered_en.csv"))
+```
+
+#### 151 Yemen
+
+```{r}
+data <- bind_rows(data, get_origin_data("151_Yemen/estat_migr_resfirst_filtered_en.csv"))
+```
+
+#### 152 Australia 
+
+```{r}
+data <- bind_rows(data, get_origin_data("152_Australia/estat_migr_resfirst_filtered_en.csv"))
+```
+
+#### 153 New Zealand
+
+```{r}
+data <- bind_rows(data, get_origin_data("153_New_Zealand/estat_migr_resfirst_filtered_en.csv"))
+```
+
+#### 154 Fiji
+
+```{r}
+data <- bind_rows(data, get_origin_data("154_Fiji/estat_migr_resfirst_filtered_en.csv"))
+```
+
+#### 155 Papua New Guinea 
+
+```{r}
+data <- bind_rows(data, get_origin_data("155_Papua_New_Guinea/estat_migr_resfirst_filtered_en.csv"))
+```
+
+#### 156 Vanuatu 
+
+```{r}
+data <- bind_rows(data, get_origin_data("156_Vanuatu/estat_migr_resfirst_filtered_en.csv"))
+```
+
+#### 157 Tonga 
+
+```{r}
+data <- bind_rows(data, get_origin_data("157_Tonga/estat_migr_resfirst_filtered_en.csv"))
+```
+
+#### Export processed dataset
+
+```{r save_data}
+# Save combined migration permits dataset to CSV
+write.csv(data, "00_permits.csv", row.names = FALSE)
+```
+
+## (2) Inequality-adjusted Human Development Index (IHDI)
+
+```{r ihdi_raw}
+setwd("/Users/nv/Documents/summer/code")
+
+# Load IHDI data from UNDP (2010–2023 time series)
+ihdi <- read_csv("../hdi/HDR25_Composite_indices_complete_time_series.csv")
+
+# EU28 countries (to be excluded for consistency with permits dataset)
+eu28 <- c(
+  "Austria","Belgium","Bulgaria","Cyprus","Czechia","Denmark","Estonia",
+  "Finland","France","Germany","Greece","Hungary","Ireland","Italy",
+  "Latvia","Lithuania","Luxembourg","Malta","Netherlands","Poland",
+  "Portugal","Romania","Slovakia","Slovenia","Spain","Sweden", "Croatia",
+  "United Kingdom"
+)
+
+ihdi <- ihdi %>% 
+  # Keep only relevant development and inequality indicators (2010–2023)
+  select(
+    country, hdicode,
+    num_range("hdi_", 2010:2023),
+    num_range("le_", 2010:2023), # life expectancy at birth (HDI component)
+    num_range("eys_", 2010:2023), # expected years of schooling (HDI component)
+    num_range("mys_", 2010:2023), # mean years of schooling (HDI component)
+    num_range("gnipc_", 2010:2023), # GNI per capita (HDI component)
+    num_range("ihdi_", 2010:2023),
+    num_range("coef_ineq_", 2010:2023), 
+    num_range("loss_", 2010:2023),
+    num_range("ineq_le_", 2010:2023),
+    num_range("ineq_edu_", 2010:2023),
+    num_range("ineq_inc_", 2010:2023),
+    num_range("pop_total_", 2010:2023)
+  ) %>% 
+  # Only retain country data for non-EU countries
+  filter(!(country %in% eu28))
+
+# Reshape: long format (indicator-year-value)
+ihdi <- ihdi %>%
+  pivot_longer(
+    cols = -c(country, hdicode),
+    names_to  = c("indicator", "year"),
+    names_pattern = "(.+)_(\\d{4})",
+    values_to = "value"
+  ) %>%
+  mutate(year = as.integer(year))
+
+# Reshape: wide format (one row per country-year, indicators as columns)
+ihdi <- ihdi %>%
+  pivot_wider(
+    names_from  = indicator,
+    values_from = value
+  ) %>%
+  select(country, hdicode, year, everything())
+
+# Save Development dataset
+write.csv(ihdi, "../00_data/01_ihdi.csv", row.names = FALSE)
+
+```
+
+
+## (3) Harmonise IHDI and migr_resfirst Datasets 
+
+```{r join_datasets}
+# --- Harmonise country-years across migr_resfirst (data) and ihdi datasets ---------
+
+## Step 1: Drop countries with no IHDI data for any year (2010-2023)
+countries_all_na_ihdi <- ihdi %>%
+  group_by(country) %>%
+  summarise(all_na = all(is.na(ihdi)), .groups = "drop") %>%
+  filter(all_na) %>%
+  arrange(country) %>%
+  pull(country)
+
+ihdi <- ihdi %>% 
+  filter(!(country %in% countries_all_na_ihdi))
+
+# Also remove these from migr_resfirst data (except those already absent)
+countries_all_na_ihdi_filtered <- setdiff(
+  countries_all_na_ihdi,
+  c("Korea (Democratic People's Rep. of)",
+    "Micronesia (Federated States of)",
+    "Monaco",
+    "San Marino")
+data <- data %>%
+  filter(!(origin %in% countries_all_na_ihdi_filtered))
+
+## Step 2: Exclude entities/regional aggregates not in migr_resfirst data
+remove_from_ihdi <- c("Hong Kong, China (SAR)", "Kiribati", "Marshall Islands",
+                      "Nauru", "Palau", "Samoa", "Solomon Islands", "Tuvalu")
+ihdi_averages <- c("Very high human development", "High human development", 
+                   "Medium human development", "Low human development",
+                   "Arab States", "East Asia and the Pacific",
+                   "Europe and Central Asia", "Latin America and the Caribbean",
+                   "South Asia", "Sub-Saharan Africa", "World")
+
+ihdi <- ihdi %>%
+  filter(!(country %in% c(remove_from_ihdi, ihdi_averages)))
+
+## Step 3: Harmonise country names between data and ihdi
+data <- data %>%
+  mutate(origin = case_when(
+    origin == "Moldova" ~ "Moldova (Republic of)",
+    origin == "Russia" ~ "Russian Federation",
+    origin == "Democratic Republic of the Congo" ~ "Congo (Democratic Republic of the)",
+    origin == "São Tomé and Príncipe" ~ "Sao Tome and Principe",
+    origin == "Tanzania" ~ "Tanzania (United Republic of)",
+    origin == "Eswatini" ~ "Eswatini (Kingdom of)",
+    origin == "Gambia, The" ~ "Gambia",
+    origin == "Bolivia" ~ "Bolivia (Plurinational State of)",
+    origin == "Venezuela" ~ "Venezuela (Bolivarian Republic of)",
+    origin == "South Korea" ~ "Korea (Republic of)",
+    origin == "Iran" ~ "Iran (Islamic Republic of)",
+    origin == "Laos" ~ "Lao People's Democratic Republic",
+    origin == "Myanmar/Burma" ~ "Myanmar",
+    origin == "Palestine*" ~ "Palestine, State of",
+    origin == "Syria" ~ "Syrian Arab Republic",
+    TRUE ~ origin
+  ))
+
+## Step 4: Drop countries in migration data without ihdi coverage
+data <- data %>%
+  filter(!(origin %in% c("Taiwan", "Kosovo*")))
+
+## Step 5: Fix spelling inconsistencies (Turkey, Ivory Coast)
+ihdi <- ihdi %>%
+  mutate(country = ifelse(country == "T\xfcrkiye", "Turkey", country))
+data <- data %>%
+  mutate(origin = ifelse(origin == "Türkiye", "Turkey", origin))
+
+ihdi <- ihdi %>%
+  mutate(country = ifelse(country == "C\xf4te d'Ivoire", "Ivory Coast", country))
+data <- data %>%
+  mutate(origin = ifelse(origin == "Côte d’Ivoire", "Ivory Coast", origin))
+
+## Step 6: Final merge — migr_resfirst + ihdi
+d <- inner_join(
+  data,
+  ihdi,
+  by = c("origin" = "country", "year" = "year")
+)
+
+
+```
+
+## (4) Adding Additional Variables to the Joined Dataset "d"
+
+```{r new_variables}
+# --- Human Development Classes --------------------------------
+d <- d %>%
+  mutate(ihdi_class = case_when(
+    ihdi < 0.550 ~ "Low human development",
+    ihdi >= 0.550 & ihdi < 0.700 ~ "Medium human development",
+    ihdi >= 0.700 & ihdi < 0.800 ~ "High human development",
+    ihdi >= 0.800 ~ "Very high human development"
+  ))
+
+# --- Regions --------------------------------------------------
+country_region <- c(
+  # Western World
+  "United States" = "Western World",
+  "Canada" = "Western World",
+  "Norway" = "Western World",
+  "Switzerland" = "Western World",
+  "Andorra" = "Western World",
+  "Iceland" = "Western World",
+  "Australia" = "Western World",
+  "New Zealand" = "Western World",
+  "Japan" = "Western World",
+  "Korea (Republic of)" = "Western World",
+  "Singapore" = "Western World",
+  "Israel" = "Western World",
+  # Other Europe
+  "Ukraine" = "Other Europe",
+  "Moldova (Republic of)" = "Other Europe",
+  "North Macedonia" = "Other Europe",
+  "Albania" = "Other Europe",
+  "Serbia" = "Other Europe",
+  "Bosnia and Herzegovina" = "Other Europe",
+  "Montenegro" = "Other Europe",
+  # LATAM
+  "Argentina" = "LATAM",
+  "Bolivia (Plurinational State of)" = "LATAM",
+  "Brazil" = "LATAM",
+  "Chile" = "LATAM",
+  "Colombia" = "LATAM",
+  "Ecuador" = "LATAM",
+  "Paraguay" = "LATAM",
+  "Peru" = "LATAM",
+  "Uruguay" = "LATAM",
+  "Venezuela (Bolivarian Republic of)" = "LATAM",
+  "Mexico" = "LATAM",
+  "Costa Rica" = "LATAM",
+  "El Salvador" = "LATAM",
+  "Guatemala" = "LATAM",
+  "Honduras" = "LATAM",
+  "Nicaragua" = "LATAM",
+  "Panama" = "LATAM",
+  "Bahamas" = "LATAM",
+  "Barbados" = "LATAM",
+  "Dominican Republic" = "LATAM",
+  "Haiti" = "LATAM",
+  "Jamaica" = "LATAM",
+  "Saint Lucia" = "LATAM",
+  # SSA
+  "Angola" = "SSA",
+  "Benin" = "SSA",
+  "Botswana" = "SSA",
+  "Burkina Faso" = "SSA",
+  "Burundi" = "SSA",
+  "Cameroon" = "SSA",
+  "Cabo Verde" = "SSA",
+  "Central African Republic" = "SSA",
+  "Chad" = "SSA",
+  "Comoros" = "SSA",
+  "Congo" = "SSA",
+  "Congo (Democratic Republic of the)" = "SSA",
+  "Djibouti" = "SSA",
+  "Ethiopia" = "SSA",
+  "Gabon" = "SSA",
+  "Gambia" = "SSA",
+  "Ghana" = "SSA",
+  "Guinea" = "SSA",
+  "Guinea-Bissau" = "SSA",
+  "Ivory Coast" = "SSA",
+  "Kenya" = "SSA",
+  "Lesotho" = "SSA",
+  "Liberia" = "SSA",
+  "Madagascar" = "SSA",
+  "Malawi" = "SSA",
+  "Mali" = "SSA",
+  "Mauritania" = "SSA",
+  "Mauritius" = "SSA",
+  "Mozambique" = "SSA",
+  "Namibia" = "SSA",
+  "Niger" = "SSA",
+  "Nigeria" = "SSA",
+  "Rwanda" = "SSA",
+  "Sao Tome and Principe" = "SSA",
+  "Senegal" = "SSA",
+  "Seychelles" = "SSA",
+  "Sierra Leone" = "SSA",
+  "Somalia" = "SSA",
+  "South Africa" = "SSA",
+  "South Sudan" = "SSA",
+  "Eswatini (Kingdom of)" = "SSA",
+  "Tanzania (United Republic of)" = "SSA",
+  "Togo" = "SSA",
+  "Uganda" = "SSA",
+  "Zambia" = "SSA",
+  "Zimbabwe" = "SSA",
+  # MENA
+  "Algeria" = "MENA",
+  "Egypt" = "MENA",
+  "Morocco" = "MENA",
+  "Tunisia" = "MENA",
+  "Sudan" = "MENA",
+  "Iran (Islamic Republic of)" = "MENA",
+  "Iraq" = "MENA",
+  "Jordan" = "MENA",
+  "Palestine, State of" = "MENA",
+  "Syrian Arab Republic" = "MENA",
+  "United Arab Emirates" = "MENA",
+  "Yemen" = "MENA",
+  "Oman" = "MENA",
+  "Turkey" = "MENA",
+  # Asia – South
+  "Bangladesh" = "Asia – South",
+  "Bhutan" = "Asia – South",
+  "India" = "Asia – South",
+  "Maldives" = "Asia – South",
+  "Nepal" = "Asia – South",
+  "Pakistan" = "Asia – South",
+  "Sri Lanka" = "Asia – South",
+  # Asia – Southeast
+  "Brunei Darussalam" = "Asia – Southeast",
+  "Cambodia" = "Asia – Southeast",
+  "Indonesia" = "Asia – Southeast",
+  "Lao People's Democratic Republic" = "Asia – Southeast",
+  "Malaysia" = "Asia – Southeast",
+  "Myanmar" = "Asia – Southeast",
+  "Philippines" = "Asia – Southeast",
+  "Thailand" = "Asia – Southeast",
+  "Timor-Leste" = "Asia – Southeast",
+  "Viet Nam" = "Asia – Southeast",
+  "Fiji" = "Asia – Southeast",
+  "Papua New Guinea" = "Asia – Southeast",
+  "Tonga" = "Asia – Southeast",
+  "Vanuatu" = "Asia – Southeast",
+  # Asia – Central
+  "Afghanistan" = "Asia – Central",
+  "Kazakhstan" = "Asia – Central",
+  "Kyrgyzstan" = "Asia – Central",
+  "Tajikistan" = "Asia – Central",
+  "Armenia" = "Asia – Central",
+  "Azerbaijan" = "Asia – Central",
+  "Georgia" = "Asia – Central",
+  "Russian Federation" = "Asia – Central",
+  "Belarus" = "Asia – Central",
+  "China" = "Asia – Central",
+  "Mongolia" = "Asia – Central"
+)
+
+d$region <- country_region[d$origin]
+
+# Broad region grouping (collapse sub-Asia into "Asia")
+d$region_broad <- ifelse(
+  d$region %in% c("Asia – South", "Asia – Southeast", "Asia – Central"),
+  "Asia",
+  d$region
+)
+
+# --- Languages -----------------------------------------------
+
+country_language <- c(
+  "United States" = "English",
+  "Canada" = "exception",
+  "Norway" = "no",
+  "Switzerland" = "exception",
+  "Andorra" = "no",
+  "Iceland" = "no",
+  "Australia" = "English",
+  "New Zealand" = "English",
+  "Japan" = "no",
+  "Korea (Republic of)" = "no",
+  "Singapore" = "exception",
+  "Israel" = "no",
+  
+  "Ukraine" = "no",
+  "Moldova (Republic of)" = "no",
+  "North Macedonia" = "no",
+  "Albania" = "no",
+  "Serbia" = "no",
+  "Bosnia and Herzegovina" = "no",
+  "Montenegro" = "no",
+  
+  "Argentina" = "Spanish",
+  "Bolivia (Plurinational State of)" = "Spanish",
+  "Brazil" = "Portuguese",
+  "Chile" = "Spanish",
+  "Colombia" = "Spanish",
+  "Ecuador" = "Spanish",
+  "Paraguay" = "Spanish",
+  "Peru" = "Spanish",
+  "Uruguay" = "Spanish",
+  "Venezuela (Bolivarian Republic of)" = "Spanish",
+  "Mexico" = "Spanish",
+  "Costa Rica" = "Spanish",
+  "El Salvador" = "Spanish",
+  "Guatemala" = "Spanish",
+  "Honduras" = "Spanish",
+  "Nicaragua" = "Spanish",
+  "Panama" = "Spanish",
+  "Bahamas" = "English",
+  "Barbados" = "English",
+  "Dominican Republic" = "Spanish",
+  "Haiti" = "French",
+  "Jamaica" = "English",
+  "Saint Lucia" = "English",
+  
+  "Angola" = "Portuguese",
+  "Benin" = "French",
+  "Botswana" = "English",
+  "Burkina Faso" = "French",
+  "Burundi" = "French",
+  "Cameroon" = "French",
+  "Cabo Verde" = "Portuguese",
+  "Central African Republic" = "French",
+  "Chad" = "French",
+  "Comoros" = "French",
+  "Congo" = "French",
+  "Congo (Democratic Republic of the)" = "French",
+  "Djibouti" = "French",
+  "Ethiopia" = "no",
+  "Gabon" = "French",
+  "Gambia" = "English",
+  "Ghana" = "English",
+  "Guinea" = "French",
+  "Guinea-Bissau" = "Portuguese",
+  "Ivory Coast" = "French",
+  "Kenya" = "English",
+  "Lesotho" = "English",
+  "Liberia" = "English",
+  "Madagascar" = "French",
+  "Malawi" = "English",
+  "Mali" = "French",
+  "Mauritania" = "French co-official",
+  "Mauritius" = "French",
+  "Mozambique" = "Portuguese",
+  "Namibia" = "English",
+  "Niger" = "French",
+  "Nigeria" = "English",
+  "Rwanda" = "English",
+  "Sao Tome and Principe" = "Portuguese",
+  "Senegal" = "French",
+  "Seychelles" = "exception",
+  "Sierra Leone" = "English",
+  "Somalia" = "English",
+  "South Africa" = "English",
+  "South Sudan" = "English",
+  "Eswatini (Kingdom of)" = "English",
+  "Tanzania (United Republic of)" = "English",
+  "Togo" = "French",
+  "Uganda" = "English",
+  "Zambia" = "English",
+  "Zimbabwe" = "English",
+  
+  "Algeria" = "French co-official",
+  "Egypt" = "no",
+  "Morocco" = "French co-official",
+  "Tunisia" = "French co-official",
+  "Sudan" = "no",
+  "Iran (Islamic Republic of)" = "no",
+  "Iraq" = "no",
+  "Jordan" = "no",
+  "Palestine, State of" = "no",
+  "Syrian Arab Republic" = "no",
+  "United Arab Emirates" = "no",
+  "Yemen" = "no",
+  "Oman" = "no",
+  "Turkey" = "no",
+  
+  "India" = "English co-official",
+  "Pakistan" = "English co-official",
+  "Bangladesh" = "English co-official",
+  "Bhutan" = "no",
+  "Maldives" = "no",
+  "Nepal" = "no",
+  "Sri Lanka" = "English co-official",
+  
+  "Brunei Darussalam" = "no",
+  "Cambodia" = "no",
+  "Indonesia" = "no",
+  "Lao People's Democratic Republic" = "no",
+  "Malaysia" = "no",
+  "Myanmar" = "no",
+  "Philippines" = "English co-official",
+  "Thailand" = "no",
+  "Timor-Leste" = "no",
+  "Viet Nam" = "no",
+  "Fiji" = "English",
+  "Papua New Guinea" = "English",
+  "Tonga" = "no",
+  "Vanuatu" = "exception",
+  
+  "Afghanistan" = "no",
+  "Kazakhstan" = "no",
+  "Kyrgyzstan" = "no",
+  "Tajikistan" = "no",
+  "Armenia" = "no",
+  "Azerbaijan" = "no",
+  "Georgia" = "no",
+  "Russian Federation" = "no",
+  "Belarus" = "no",
+  "China" = "no",
+  "Mongolia" = "no"
+)
+
+
+d$language <- country_language[d$origin]
+```
+
+
+```{r save_d}
+write_csv(d, "00_data/02_final_dataset.csv")
+```
